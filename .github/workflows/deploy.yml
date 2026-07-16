@@ -1,0 +1,142 @@
+name: Deploy
+
+on:
+  push:
+    branches: [dev]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  # Always runs first (and is a fast no-op when infra/terraform hasn't
+  # changed) so infra is guaranteed up to date before the app is deployed,
+  # including on the very first push to this repo.
+  infra:
+    uses: ./.github/workflows/infra-apply.yml
+    secrets: inherit
+    permissions:
+      contents: read
+      id-token: write
+
+  build-and-deploy:
+    needs: infra
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect application changes
+        id: changes
+        run: |
+          if [ "${{ github.event.before }}" = "0000000000000000000000000000000000000000" ]; then
+            echo "First push on this branch - deploying."
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git diff --quiet "${{ github.event.before }}" "${{ github.sha }}" -- index.js package.json package-lock.json deploy/ec2; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: steps.changes.outputs.skip == 'false'
+        with:
+          role-to-assume: arn:aws:iam::478546323821:role/devops-agent-test-dev-gha
+          aws-region: us-west-2
+
+      - uses: hashicorp/setup-terraform@v3
+        if: steps.changes.outputs.skip == 'false'
+        with:
+          terraform_version: "1.10.5"
+
+      - name: Install dependencies
+        if: steps.changes.outputs.skip == 'false'
+        run: npm ci --omit=dev
+
+      - name: Package build artifact
+        if: steps.changes.outputs.skip == 'false'
+        run: |
+          mkdir -p dist
+          tar -czf "dist/devops-agent-test-${{ github.sha }}.tar.gz" \
+            --exclude=dist \
+            --exclude=.git \
+            --exclude=infra \
+            --exclude=.github \
+            .
+
+      - name: Read Terraform outputs
+        if: steps.changes.outputs.skip == 'false'
+        id: tf-outputs
+        working-directory: infra/terraform
+        run: |
+          terraform init -input=false
+          echo "bucket=$(terraform output -raw artifact_bucket)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact to S3
+        if: steps.changes.outputs.skip == 'false'
+        env:
+          ARTIFACT_BUCKET: ${{ steps.tf-outputs.outputs.bucket }}
+          ARTIFACT_KEY: releases/devops-agent-test-${{ github.sha }}.tar.gz
+        run: |
+          aws s3 cp "dist/devops-agent-test-${{ github.sha }}.tar.gz" "s3://${ARTIFACT_BUCKET}/${ARTIFACT_KEY}"
+
+      - name: Deploy via SSM
+        if: steps.changes.outputs.skip == 'false'
+        env:
+          ARTIFACT_BUCKET: ${{ steps.tf-outputs.outputs.bucket }}
+          ARTIFACT_KEY: releases/devops-agent-test-${{ github.sha }}.tar.gz
+        run: |
+          {
+            echo "export ARTIFACT_BUCKET='${ARTIFACT_BUCKET}'"
+            echo "export ARTIFACT_KEY='${ARTIFACT_KEY}'"
+            cat deploy/ec2/deploy.sh
+          } > /tmp/run-deploy.sh
+
+          jq -Rs '{commands: (split("\n") | map(select(length > 0)))}' /tmp/run-deploy.sh > /tmp/params.json
+
+          COMMAND_ID=$(aws ssm send-command \
+            --document-name "AWS-RunShellScript" \
+            --targets "Key=tag:Application,Values=devops-agent-test" "Key=tag:Environment,Values=dev" \
+            --comment "Deploy devops-agent-test ${{ github.sha }}" \
+            --parameters file:///tmp/params.json \
+            --query "Command.CommandId" --output text)
+          echo "SSM command id: ${COMMAND_ID}"
+
+          # Give SSM a moment to register invocations on the targeted instances.
+          sleep 5
+
+          INSTANCE_IDS=$(aws ssm list-command-invocations --command-id "${COMMAND_ID}" --query 'CommandInvocations[].InstanceId' --output text)
+          if [ -z "${INSTANCE_IDS}" ]; then
+            echo "No instances picked up the SSM command"
+            exit 1
+          fi
+
+          for INSTANCE_ID in ${INSTANCE_IDS}; do
+            echo "Waiting on ${INSTANCE_ID}"
+            for i in $(seq 1 30); do
+              STATUS=$(aws ssm get-command-invocation \
+                --command-id "${COMMAND_ID}" \
+                --instance-id "${INSTANCE_ID}" \
+                --query "Status" --output text 2>/dev/null || echo "Pending")
+              echo "  status: ${STATUS}"
+              if [ "${STATUS}" = "Success" ]; then
+                break
+              fi
+              if [ "${STATUS}" = "Failed" ] || [ "${STATUS}" = "Cancelled" ] || [ "${STATUS}" = "TimedOut" ]; then
+                echo "SSM command failed on ${INSTANCE_ID} with status ${STATUS}"
+                aws ssm get-command-invocation --command-id "${COMMAND_ID}" --instance-id "${INSTANCE_ID}" --query "StandardErrorContent" --output text
+                exit 1
+              fi
+              if [ "${i}" -eq 30 ]; then
+                echo "Timed out waiting for SSM command on ${INSTANCE_ID}"
+                exit 1
+              fi
+              sleep 10
+            done
+          done

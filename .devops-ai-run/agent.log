@@ -1,0 +1,15 @@
+## Summary
+
+Created a fresh EC2 deployment for `devops-agent-test` (dev), since this is a first-time deploy (no existing `infra/terraform/` and no Terraform state object):
+
+**Terraform** (`infra/terraform/`) — new VPC (2 public/2 private subnets via a local `vpc` module, IGW, single NAT GW), ALB + target group (health check on `/`) + listener, security groups (ALB open on 80, instance only reachable from ALB — no SSH ingress), IAM instance role (SSM Core + scoped CloudWatch Logs + scoped S3 artifact-bucket read), an S3 build-artifacts bucket, and a launch template + Auto Scaling Group (`desired/min/max` from `TF_VAR_*`). S3 backend wired to the existing tfstate bucket/key with `use_lockfile`. Sizing fields that overlap the GitHub Actions repo variables (`AWS_REGION`, `NODE_INSTANCE_TYPES`, `NODE_{DESIRED,MIN,MAX}_SIZE`, `SUBNET_{PUBLIC,PRIVATE}_COUNT`) have no Terraform literal defaults — they're exported as `TF_VAR_*` in the workflows, with the list(string) defensively rebuilt via strip/split/`jq` re-quoting.
+
+**Deploy artifact** (`deploy/ec2/`) — systemd unit (`devops-agent-test.service`, embedded into instance user-data at launch) and `deploy.sh` (S3 tarball pull, symlink swap, service restart), matching the plain-process/systemd strategy since no container was requested.
+
+**Workflows** (`.github/workflows/`) — `infra-plan.yml` (PR-triggered plan + comment), `infra-apply.yml` (`workflow_call`-only, no `pull-requests` permission), `deploy.yml` (push-triggered: `infra` job always runs first, then `build-and-deploy` builds/tars the app, uploads to S3, and SSM-deploys with polling on `get-command-invocation`). All AWS auth is OIDC via the given role ARN.
+
+Skipped `deploy/secret-vars.dev.yaml` — the ticket didn't ask for secrets/env wiring and the app has no runtime secrets; the one catalog entry (`sample-api`'s DB URL) doesn't match this app.
+
+Ran `terraform fmt -recursive` (fixed 2 files) and `terraform validate` (passed, using a temporarily relaxed version constraint locally since this host's Terraform is 1.9.8 — restored to `>= 1.10` afterward; CI pins Terraform 1.10.5 via `setup-terraform`). Also added a `.gitignore` entry for `.terraform/`, `*.tfstate`, etc.
+
+Per the stop condition: no commit, push, PR, or Jira reply — that's left to the finalize stage.

@@ -1,0 +1,56 @@
+name: Infra Apply
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: infra/terraform
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::478546323821:role/devops-agent-test-dev-gha
+          aws-region: us-west-2
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.5"
+
+      # Sizing values come from the operator-maintained infra-config, exposed
+      # here as GitHub Actions repository variables. list(string) variables
+      # are rebuilt defensively because `${{ vars.NAME }}` interpolation can
+      # drop the inner quote characters from a stored JSON array.
+      - name: Export TF_VAR_* from repository variables
+        run: |
+          echo "TF_VAR_aws_region=${{ vars.AWS_REGION }}" >> "$GITHUB_ENV"
+          echo "TF_VAR_desired_size=${{ vars.NODE_DESIRED_SIZE }}" >> "$GITHUB_ENV"
+          echo "TF_VAR_min_size=${{ vars.NODE_MIN_SIZE }}" >> "$GITHUB_ENV"
+          echo "TF_VAR_max_size=${{ vars.NODE_MAX_SIZE }}" >> "$GITHUB_ENV"
+          echo "TF_VAR_subnet_public_count=${{ vars.SUBNET_PUBLIC_COUNT }}" >> "$GITHUB_ENV"
+          echo "TF_VAR_subnet_private_count=${{ vars.SUBNET_PRIVATE_COUNT }}" >> "$GITHUB_ENV"
+
+          raw="${{ vars.NODE_INSTANCE_TYPES }}"
+          cleaned="${raw#\[}"
+          cleaned="${cleaned%\]}"
+          cleaned="${cleaned//\"/}"
+          IFS=',' read -ra items <<< "$cleaned"
+          node_instance_types_json=$(printf '%s\n' "${items[@]}" | sed 's/^ *//;s/ *$//' | grep -v '^$' | jq -R . | jq -s -c .)
+          echo "TF_VAR_node_instance_types=${node_instance_types_json}" >> "$GITHUB_ENV"
+
+      - name: Terraform init
+        run: terraform init -input=false
+
+      - name: Terraform validate
+        run: terraform validate
+
+      - name: Terraform apply
+        run: terraform apply -auto-approve -input=false

@@ -1,0 +1,14 @@
+{
+  "workspace": "/opt/devops-ai/workspaces/testing-agent-04",
+  "issue": "DEP-60",
+  "comment_id": "10642",
+  "repo": "testing-agent-04",
+  "github_owner": "Shivamssharma03",
+  "source_branch": "dev",
+  "target_branch": "dev",
+  "env": "dev",
+  "application_name": "devops-agent-test",
+  "platform": "ec2",
+  "github_actions_role_arn": "arn:aws:iam::478546323821:role/devops-agent-test-dev-gha",
+  "github_actions_role_policy_arn": "arn:aws:iam::478546323821:policy/devops-agent-test-dev-gha-ec2"
+}

@@ -1,0 +1,81 @@
+name: Infra Plan
+
+on:
+  pull_request:
+    branches: [dev]
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: infra/terraform
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::478546323821:role/devops-agent-test-dev-gha
+          aws-region: us-west-2
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.5"
+
+      # Sizing values come from the operator-maintained infra-config, exposed
+      # here as GitHub Actions repository variables. list(string) variables
+      # are rebuilt defensively because `${{ vars.NAME }}` interpolation can
+      # drop the inner quote characters from a stored JSON array.
+      - name: Export TF_VAR_* from repository variables
+        run: |
+          echo "TF_VAR_aws_region=${{ vars.AWS_REGION }}" >> "$GITHUB_ENV"
+          echo "TF_VAR_desired_size=${{ vars.NODE_DESIRED_SIZE }}" >> "$GITHUB_ENV"
+          echo "TF_VAR_min_size=${{ vars.NODE_MIN_SIZE }}" >> "$GITHUB_ENV"
+          echo "TF_VAR_max_size=${{ vars.NODE_MAX_SIZE }}" >> "$GITHUB_ENV"
+          echo "TF_VAR_subnet_public_count=${{ vars.SUBNET_PUBLIC_COUNT }}" >> "$GITHUB_ENV"
+          echo "TF_VAR_subnet_private_count=${{ vars.SUBNET_PRIVATE_COUNT }}" >> "$GITHUB_ENV"
+
+          raw="${{ vars.NODE_INSTANCE_TYPES }}"
+          cleaned="${raw#\[}"
+          cleaned="${cleaned%\]}"
+          cleaned="${cleaned//\"/}"
+          IFS=',' read -ra items <<< "$cleaned"
+          node_instance_types_json=$(printf '%s\n' "${items[@]}" | sed 's/^ *//;s/ *$//' | grep -v '^$' | jq -R . | jq -s -c .)
+          echo "TF_VAR_node_instance_types=${node_instance_types_json}" >> "$GITHUB_ENV"
+
+      - name: Terraform fmt
+        run: terraform fmt -check -recursive
+
+      - name: Terraform init
+        run: terraform init -input=false
+
+      - name: Terraform validate
+        run: terraform validate
+
+      - name: Terraform plan
+        id: plan
+        run: terraform plan -no-color -input=false
+        continue-on-error: true
+
+      - name: Comment plan on PR
+        uses: actions/github-script@v7
+        env:
+          PLAN: "terraform\n${{ steps.plan.outputs.stdout }}"
+        with:
+          script: |
+            const output = `#### Terraform Plan\n\`\`\`\n${process.env.PLAN}\n\`\`\``;
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: output,
+            });
+
+      - name: Fail if plan failed
+        if: steps.plan.outcome == 'failure'
+        run: exit 1
