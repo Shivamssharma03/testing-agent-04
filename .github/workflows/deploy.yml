@@ -75,7 +75,9 @@ jobs:
 
       - name: Apply Kubernetes manifests
         if: steps.changes.outputs.changed == 'true'
-        run: kubectl apply -f deploy/k8s/
+        run: |
+          kubectl apply -f deploy/k8s/namespace.yaml
+          kubectl apply -f deploy/k8s/
 
       - name: Update image and wait for rollout
         if: steps.changes.outputs.changed == 'true'
