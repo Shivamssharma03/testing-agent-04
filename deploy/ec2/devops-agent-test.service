@@ -1,0 +1,17 @@
+[Unit]
+Description=devops-agent-test (dev)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/devops-agent-test/current
+ExecStart=/usr/bin/node index.js
+Restart=on-failure
+RestartSec=5
+Environment=PORT=3000
+Environment=NODE_ENV=production
+StandardOutput=append:/var/log/devops-agent-test/app.log
+StandardError=append:/var/log/devops-agent-test/app.log
+
+[Install]
+WantedBy=multi-user.target
