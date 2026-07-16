@@ -1,0 +1,101 @@
+name: Infra Apply
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  apply:
+    name: Terraform Apply + EKS Add-ons
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: infra/terraform
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::478546323821:role/github-actions-rtcai-listener-token-test-dev-deploy
+          aws-region: ${{ vars.AWS_REGION || 'us-west-2' }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.5"
+
+      - name: Export TF_VAR_* from repo variables
+        run: |
+          echo "TF_VAR_aws_region=${{ vars.AWS_REGION }}" >> "$GITHUB_ENV"
+          echo "TF_VAR_subnet_public_count=${{ vars.SUBNET_PUBLIC_COUNT }}" >> "$GITHUB_ENV"
+          echo "TF_VAR_subnet_private_count=${{ vars.SUBNET_PRIVATE_COUNT }}" >> "$GITHUB_ENV"
+          echo "TF_VAR_node_desired_size=${{ vars.NODE_DESIRED_SIZE }}" >> "$GITHUB_ENV"
+          echo "TF_VAR_node_min_size=${{ vars.NODE_MIN_SIZE }}" >> "$GITHUB_ENV"
+          echo "TF_VAR_node_max_size=${{ vars.NODE_MAX_SIZE }}" >> "$GITHUB_ENV"
+
+          # Defensively rebuild the list(string) value regardless of whether
+          # brackets/quotes survived ${{ vars.NAME }} interpolation.
+          raw="${{ vars.NODE_INSTANCE_TYPES }}"
+          cleaned="${raw#\[}"
+          cleaned="${cleaned%\]}"
+          cleaned="${cleaned//\"/}"
+          IFS=',' read -ra items <<< "$cleaned"
+          node_instance_types_json=$(printf '%s\n' "${items[@]}" | sed 's/^ *//;s/ *$//' | grep -v '^$' | jq -R . | jq -s -c .)
+          echo "TF_VAR_node_instance_types=${node_instance_types_json}" >> "$GITHUB_ENV"
+
+      - name: Terraform init
+        run: terraform init -input=false
+
+      - name: Terraform validate
+        run: terraform validate
+
+      - name: Terraform apply
+        run: terraform apply -input=false -auto-approve
+
+      - name: Read Datadog secret config
+        id: dd_cfg
+        working-directory: .
+        run: |
+          enabled=$(yq '.datadog.enabled' deploy/secret-vars.dev.yaml)
+          echo "enabled=$enabled" >> "$GITHUB_OUTPUT"
+          if [ "$enabled" = "true" ]; then
+            echo "secret_id=$(yq '.datadog.api_key.secret_id' deploy/secret-vars.dev.yaml)" >> "$GITHUB_OUTPUT"
+            echo "json_key=$(yq '.datadog.api_key.json_key' deploy/secret-vars.dev.yaml)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Fetch Datadog API key from Secrets Manager
+        if: steps.dd_cfg.outputs.enabled == 'true'
+        id: dd_secret
+        run: |
+          value=$(aws secretsmanager get-secret-value \
+            --secret-id "${{ steps.dd_cfg.outputs.secret_id }}" \
+            --query SecretString --output text \
+            | jq -r --arg k "${{ steps.dd_cfg.outputs.json_key }}" '.[$k]')
+          echo "::add-mask::$value"
+          echo "api_key=$value" >> "$GITHUB_OUTPUT"
+
+      - name: Update kubeconfig
+        if: steps.dd_cfg.outputs.enabled == 'true'
+        run: aws eks update-kubeconfig --name rtcai-listener-token-test-dev --region ${{ vars.AWS_REGION || 'us-west-2' }}
+
+      - name: Install/upgrade Datadog agent
+        if: steps.dd_cfg.outputs.enabled == 'true'
+        run: |
+          helm repo add datadog https://helm.datadoghq.com
+          helm repo update
+
+          kubectl create namespace datadog --dry-run=client -o yaml | kubectl apply -f -
+          kubectl -n datadog create secret generic datadog-secret \
+            --from-literal api-key="${{ steps.dd_secret.outputs.api_key }}" \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+          helm upgrade --install datadog-agent datadog/datadog \
+            -n datadog \
+            --set datadog.apiKeyExistingSecret=datadog-secret \
+            --set datadog.site=datadoghq.com \
+            --set clusterName=rtcai-listener-token-test-dev

@@ -1,0 +1,86 @@
+name: Deploy
+
+on:
+  push:
+    branches:
+      - dev
+
+jobs:
+  infra:
+    name: Infra
+    uses: ./.github/workflows/infra-apply.yml
+    secrets: inherit
+    permissions:
+      contents: read
+      id-token: write
+
+  build-and-deploy:
+    name: Build and Deploy
+    needs: infra
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION || 'us-west-2' }}
+      ECR_REPOSITORY: rtcai-listener-token-test-dev
+      EKS_CLUSTER_NAME: rtcai-listener-token-test-dev
+      K8S_NAMESPACE: rtcai-listener-token-test-dev
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine whether app/Docker files changed
+        id: changes
+        run: |
+          if [ "${{ github.event.before }}" = "0000000000000000000000000000000000000000" ]; then
+            echo "First push on this branch -- treating as changed."
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          elif git diff --name-only "${{ github.event.before }}" "${{ github.sha }}" \
+              | grep -qE '^(Dockerfile|\.dockerignore|package\.json|package-lock\.json|index\.js|deploy/k8s/)'; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Configure AWS credentials (OIDC)
+        if: steps.changes.outputs.changed == 'true'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::478546323821:role/github-actions-rtcai-listener-token-test-dev-deploy
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to ECR
+        if: steps.changes.outputs.changed == 'true'
+        id: ecr_login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push image
+        if: steps.changes.outputs.changed == 'true'
+        id: build
+        env:
+          REGISTRY: ${{ steps.ecr_login.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -t "$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" -t "$REGISTRY/$ECR_REPOSITORY:latest" .
+          docker push "$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+          docker push "$REGISTRY/$ECR_REPOSITORY:latest"
+          echo "image=$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Update kubeconfig
+        if: steps.changes.outputs.changed == 'true'
+        run: aws eks update-kubeconfig --name "$EKS_CLUSTER_NAME" --region "$AWS_REGION"
+
+      - name: Apply Kubernetes manifests
+        if: steps.changes.outputs.changed == 'true'
+        run: kubectl apply -f deploy/k8s/
+
+      - name: Update image and wait for rollout
+        if: steps.changes.outputs.changed == 'true'
+        run: |
+          kubectl set image deployment/rtcai-listener-token-test \
+            rtcai-listener-token-test="${{ steps.build.outputs.image }}" \
+            -n "$K8S_NAMESPACE"
+          kubectl rollout status deployment/rtcai-listener-token-test -n "$K8S_NAMESPACE" --timeout=300s
