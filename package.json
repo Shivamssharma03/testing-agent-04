@@ -1,4 +1,9 @@
 {
+  "name": "rtcai-listener-token-test",
+  "version": "1.0.0",
+  "scripts": {
+    "start": "node index.js"
+  },
   "dependencies": {
     "express": "^5.2.1"
   }

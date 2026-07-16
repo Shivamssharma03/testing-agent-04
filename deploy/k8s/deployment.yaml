@@ -1,0 +1,48 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rtcai-listener-token-test
+  namespace: rtcai-listener-token-test-dev
+  labels:
+    app.kubernetes.io/name: rtcai-listener-token-test
+    app.kubernetes.io/environment: dev
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rtcai-listener-token-test
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: rtcai-listener-token-test
+        app.kubernetes.io/environment: dev
+      annotations:
+        ad.datadoghq.com/rtcai-listener-token-test.logs: '[{"source":"nodejs","service":"rtcai-listener-token-test"}]'
+    spec:
+      containers:
+        - name: rtcai-listener-token-test
+          # Placeholder image -- replaced by the deploy workflow with the ECR
+          # image it just built and pushed (kubectl set image).
+          image: 478546323821.dkr.ecr.us-west-2.amazonaws.com/rtcai-listener-token-test-dev:latest
+          ports:
+            - name: http
+              containerPort: 3000
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
